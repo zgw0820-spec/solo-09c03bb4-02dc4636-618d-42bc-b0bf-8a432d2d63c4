@@ -1,0 +1,20 @@
+services:
+  qc-score-service:
+    build: .
+    image: qc-score-service:1.0.0
+    container_name: qc-score-service
+    ports:
+      - "8000:8000"
+    environment:
+      # 每个专家每批最多推理的条数
+      EXPERT_BATCH_SIZE: "8"
+      # 每个专家等候队列最大长度
+      EXPERT_QUEUE_MAX: "32"
+      # 凑批等候时间（毫秒）
+      BATCH_LINGER_MS: "20"
+      # 模拟推理耗时（毫秒）
+      INFERENCE_DELAY_MS: "50"
+      # 复检门限
+      REINSPECT_THRESHOLD: "0.5"
+      FEATURE_DIM: "16"
+    restart: unless-stopped
