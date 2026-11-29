@@ -35,6 +35,8 @@ class Settings:
     inference_delay_ms: int = _get_int("INFERENCE_DELAY_MS", 50)
     # 复检门限：最终缺陷分数达到该值即建议复检
     reinspect_threshold: float = _get_float("REINSPECT_THRESHOLD", 0.5)
+    # 每个专家最多留存多少个成功的线上批次，供复算查询原批
+    online_batch_retention: int = _get_int("ONLINE_BATCH_RETENTION", 16)
 
 
 settings = Settings()

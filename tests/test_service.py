@@ -222,6 +222,243 @@ async def _case_batching_limits() -> None:
         await orch.stop()
 
 
+# ---------- 复算：原批重跑 + 单跑对比 ----------
+
+async def _wait_recalc(orch: Orchestrator, recalc_id: str, timeout: float = 8.0) -> dict:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while asyncio.get_running_loop().time() < deadline:
+        status = orch.get_recalc(recalc_id)
+        if status and status["status"] in ("completed", "failed", "cancelled"):
+            return status
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"复算 {recalc_id} 未在 {timeout}s 内结束")
+
+
+async def _case_recalc_reruns_original_batch() -> None:
+    orch = Orchestrator(
+        batch_size=3,
+        queue_max=32,
+        linger_seconds=0.0,
+        inference_delay_seconds=0.0,
+        retain_batches=4,
+    )
+    await orch.start()
+    try:
+        rng = np.random.default_rng(21)
+        # 灌入 6 条，确保目标样本所在批次里还有其他样本
+        ids = []
+        for _ in range(6):
+            ok, payload = await orch.submit(rng.normal(size=DIM))
+            assert ok
+            ids.append(payload["sample_id"])
+        statuses = [await _wait_completed(orch, sid) for sid in ids]
+        target = statuses[0]
+
+        before_stats = [w.stats() for w in orch.workers]
+        ok, payload, reason = await orch.submit_recalc(target["sample_id"])
+        assert ok and reason == "accepted", payload
+        result = await _wait_recalc(orch, payload["recalc_id"])
+        assert result["status"] == "completed", result
+
+        results = result["results"]
+        assert result["online_final_score"] == target["final_score"]
+        assert results["online_final_score"] == target["final_score"]
+        # 两位专家各自给出了原批复算结果
+        assert {r["expert_id"] for r in results["expert_results"]} == set(
+            target["selected_experts"]
+        )
+        assert len(results["expert_results"]) == 2
+        for expert_result in results["expert_results"]:
+            assert expert_result["batch_size"] <= 3
+            assert 0 <= expert_result["batch_index"] < expert_result["batch_size"]
+            positions = expert_result["positions"]
+            assert len(positions) == expert_result["batch_size"]
+            assert [p["batch_index"] for p in positions] == list(range(len(positions)))
+            assert all(p["batch_id"] == expert_result["batch_id"] for p in positions)
+            assert sum(1 for p in positions if p["is_target"]) == 1
+            # 固定权重下，按原批顺序重跑与单跑都应复现原分
+            assert abs(expert_result["batch_rerun_score"] - expert_result["original_score"]) < 1e-12
+            assert abs(expert_result["single_run_score"] - expert_result["original_score"]) < 1e-12
+            for p in positions:
+                assert abs(p["batch_rerun_score"] - p["original_score"]) < 1e-12
+                if p["is_target"]:
+                    assert p["single_run_score"] is not None
+                else:
+                    assert p["single_run_score"] is None
+        assert abs(results["batch_rerun_final_score"] - target["final_score"]) < 1e-12
+        assert abs(results["single_run_final_score"] - target["final_score"]) < 1e-12
+
+        # 复算只允许一轮；结束后可再次受理
+        ok2, payload2, reason2 = await orch.submit_recalc(target["sample_id"])
+        assert ok2 and reason2 == "accepted"
+
+        # 复算不改变线上批次计数与留存
+        after_stats = [w.stats() for w in orch.workers]
+        for before, after in zip(before_stats, after_stats):
+            assert after["total_batches"] == before["total_batches"]
+            assert after["total_samples"] == before["total_samples"]
+            assert after["retained_batches"] == before["retained_batches"]
+    finally:
+        await orch.stop()
+
+
+async def _case_recalc_rejects_missing_batch() -> None:
+    # 只留 1 个批次：目标批次很快被后续批次挤掉
+    orch = Orchestrator(
+        batch_size=2,
+        queue_max=64,
+        linger_seconds=0.0,
+        inference_delay_seconds=0.0,
+        retain_batches=1,
+    )
+    await orch.start()
+    try:
+        rng = np.random.default_rng(33)
+        ok, payload = await orch.submit(rng.normal(size=DIM))
+        assert ok
+        target_id = payload["sample_id"]
+        await _wait_completed(orch, target_id)
+        target = orch.get_status(target_id)
+        batch_ids = {
+            e: orch._records[target_id].expert_batch_ids[e]
+            for e in target["selected_experts"]
+        }
+
+        # 再跑足够多的样本，把原批全部挤出留存（每专家只留最近 1 批）
+        for _ in range(24):
+            ok2, _ = await orch.submit(rng.normal(size=DIM))
+            if ok2:
+                pass
+        # 等待线上清空
+        deadline = asyncio.get_running_loop().time() + 3.0
+        while any(w.queue_depth or w.running_batch for w in orch.workers):
+            assert asyncio.get_running_loop().time() < deadline
+            await asyncio.sleep(0.01)
+        for e, batch_id in batch_ids.items():
+            assert orch.worker(e).get_retained_batch(batch_id) is None
+
+        ok3, rejected, reason = await orch.submit_recalc(target_id)
+        assert not ok3 and reason == "missing_batches", rejected
+        missing = {m["expert_id"]: m["batch_id"] for m in rejected["missing_batches"]}
+        assert missing == batch_ids, "必须指出缺的是哪个专家的哪一批"
+    finally:
+        await orch.stop()
+
+
+async def _case_recalc_runs_after_eviction_once_accepted() -> None:
+    orch = Orchestrator(
+        batch_size=2,
+        queue_max=16,
+        linger_seconds=0.0,
+        inference_delay_seconds=0.05,
+        retain_batches=2,
+    )
+    await orch.start()
+    try:
+        rng = np.random.default_rng(44)
+        ok, payload = await orch.submit(rng.normal(size=DIM))
+        assert ok
+        target_id = payload["sample_id"]
+        await _wait_completed(orch, target_id)
+
+        ok2, accepted, reason = await orch.submit_recalc(target_id)
+        assert ok2 and reason == "accepted"
+        # 复算刚受理就把所有留存清空，模拟原批被淘汰
+        for w in orch.workers:
+            w._retained.clear()
+        result = await _wait_recalc(orch, accepted["recalc_id"])
+        assert result["status"] == "completed", result
+        assert result["results"]["expert_results"]
+    finally:
+        await orch.stop()
+
+
+async def _case_recalc_single_flight() -> None:
+    orch = Orchestrator(
+        batch_size=2,
+        queue_max=16,
+        linger_seconds=0.0,
+        inference_delay_seconds=0.1,
+        retain_batches=4,
+    )
+    await orch.start()
+    try:
+        rng = np.random.default_rng(55)
+        ok, payload = await orch.submit(rng.normal(size=DIM))
+        assert ok
+        target_id = payload["sample_id"]
+        await _wait_completed(orch, target_id)
+
+        ok2, accepted, reason = await orch.submit_recalc(target_id)
+        assert ok2 and reason == "accepted"
+        # 一轮未结束时再次发起 -> 忙
+        ok3, busy, reason3 = await orch.submit_recalc(target_id)
+        assert not ok3 and reason3 == "busy"
+        assert busy["status"] == "busy"
+        await _wait_recalc(orch, accepted["recalc_id"])
+
+        # 结束（即使已完成）后可再次受理
+        ok4, _, reason4 = await orch.submit_recalc(target_id)
+        assert ok4 and reason4 == "accepted"
+    finally:
+        await orch.stop()
+
+
+async def _case_recalc_respects_pause_and_online_first() -> None:
+    orch = Orchestrator(
+        batch_size=2,
+        queue_max=16,
+        linger_seconds=0.0,
+        inference_delay_seconds=0.0,
+        retain_batches=8,
+    )
+    await orch.start()
+    experts = [w.expert_id for w in orch.workers]
+    # 暂停全部专家，先让线上样本堆积
+    for e in experts:
+        orch.set_paused(e, True)
+    try:
+        rng = np.random.default_rng(66)
+        ok, payload = await orch.submit(rng.normal(size=DIM))
+        assert ok
+        target_id = payload["sample_id"]
+
+        ok2, accepted, reason = await orch.submit_recalc(target_id)
+        assert not ok2 and reason == "not_completed"
+
+        # 目标先出分，再暂停并堆积线上样本
+        for e in experts:
+            orch.set_paused(e, False)
+        await _wait_completed(orch, target_id)
+
+        for e in experts:
+            orch.set_paused(e, True)
+        pending_ids = []
+        for _ in range(6):
+            ok3, p = await orch.submit(rng.normal(size=DIM))
+            if ok3:
+                pending_ids.append(p["sample_id"])
+
+        ok4, accepted, reason4 = await orch.submit_recalc(target_id)
+        assert ok4 and reason4 == "accepted"
+        await asyncio.sleep(0.2)
+        # 线上样本尚未处理完，复算不能完成（暂停 + 先处理线上）
+        assert orch.get_recalc(accepted["recalc_id"])["status"] == "running"
+        assert any(orch.get_status(sid)["status"] != "completed" for sid in pending_ids)
+
+        for e in experts:
+            orch.set_paused(e, False)
+        result = await _wait_recalc(orch, accepted["recalc_id"])
+        assert result["status"] == "completed"
+        # 复算完成时，等候中的线上样本都已出分
+        for sid in pending_ids:
+            assert orch.get_status(sid)["status"] == "completed"
+    finally:
+        for e in experts:
+            orch.set_paused(e, False)
+        await orch.stop()
+
+
 # ---------- HTTP API 全流程 ----------
 
 async def _case_http_api() -> None:
@@ -271,6 +508,56 @@ async def _case_http_api() -> None:
             r = await client.post("/experts/9/pause", json={"paused": True})
             assert r.status_code == 404
 
+            # 复算：正常受理并逐位返回两位专家原批信息
+            r = await client.post("/recalcs", json={"sample_id": sid})
+            assert r.status_code == 202, r.text
+            accepted = r.json()
+            assert accepted["status"] == "running"
+            assert set(accepted["batch_ids"]) == {str(e) for e in final["selected_experts"]}
+
+            recalc = None
+            for _ in range(200):
+                r = await client.get(f"/recalcs/{accepted['recalc_id']}")
+                assert r.status_code == 200
+                if r.json()["status"] == "completed":
+                    recalc = r.json()
+                    break
+                await asyncio.sleep(0.02)
+            assert recalc is not None
+            assert abs(recalc["results"]["online_final_score"] - final["final_score"]) < 1e-12
+            assert len(recalc["results"]["expert_results"]) == 2
+
+            # 复算列表
+            r = await client.get("/recalcs")
+            assert r.status_code == 200 and len(r.json()) >= 1
+
+            # 未出分的样本号 -> 404；不存在的复算号 -> 404
+            r = await client.post("/recalcs", json={"sample_id": "nope"})
+            assert r.status_code == 404
+            r = await client.get("/recalcs/nope")
+            assert r.status_code == 404
+
+            # 专家状态里能看到留存批次（至少被本样本选中的两位专家有留存）
+            r = await client.get("/experts")
+            stats = r.json()
+            assert all("retained_batches" in e for e in stats)
+            retained = {e["expert_id"]: e["retained_batches"] for e in stats}
+            assert all(retained[e] >= 1 for e in final["selected_experts"])
+
+            # 留存批次可查：原批按当时输入顺序列出样本号与分数
+            for expert_id in final["selected_experts"]:
+                r = await client.get(f"/experts/{expert_id}/batches")
+                assert r.status_code == 200
+                batches = r.json()
+                assert batches and all(b["expert_id"] == expert_id for b in batches)
+                target_batch = next(
+                    b for b in batches if b["batch_id"] == accepted["batch_ids"][str(expert_id)]
+                )
+                assert sid in target_batch["sample_ids"]
+                assert len(target_batch["sample_ids"]) == len(target_batch["scores"])
+            r = await client.get("/experts/9/batches")
+            assert r.status_code == 404
+
 
 # ---------- 驱动：一个事件循环顺序执行全部 async 用例 ----------
 
@@ -279,6 +566,11 @@ async def _run_async_cases() -> None:
     await _case_reject_when_either_queue_full()
     await _case_paused_expert_does_not_block_others()
     await _case_batching_limits()
+    await _case_recalc_reruns_original_batch()
+    await _case_recalc_rejects_missing_batch()
+    await _case_recalc_runs_after_eviction_once_accepted()
+    await _case_recalc_single_flight()
+    await _case_recalc_respects_pause_and_online_first()
     await _case_http_api()
 
 

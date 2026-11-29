@@ -12,6 +12,11 @@ from .config import settings
 from .schemas import (
     ExpertStatus,
     PauseRequest,
+    RecalcAccepted,
+    RecalcRejected,
+    RecalcRequest,
+    RecalcStatus,
+    RetainedBatchInfo,
     SampleStatus,
     SubmitAccepted,
     SubmitRejected,
@@ -89,6 +94,17 @@ async def list_experts() -> list:
     return _orchestrator(app).expert_statuses()
 
 
+@app.get("/experts/{expert_id}/batches", response_model=list[RetainedBatchInfo])
+async def list_expert_batches(expert_id: int) -> list:
+    orchestrator = _orchestrator(app)
+    if not 0 <= expert_id < settings.expert_count:
+        raise HTTPException(
+            status_code=404,
+            detail=f"专家编号应在 0..{settings.expert_count - 1} 之间",
+        )
+    return orchestrator.expert_batches(expert_id)
+
+
 @app.post("/experts/{expert_id}/pause", response_model=ExpertStatus)
 async def set_expert_pause(expert_id: int, req: PauseRequest) -> dict:
     orchestrator = _orchestrator(app)
@@ -99,3 +115,38 @@ async def set_expert_pause(expert_id: int, req: PauseRequest) -> dict:
         )
     orchestrator.set_paused(expert_id, req.paused)
     return orchestrator.worker(expert_id).stats()
+
+
+@app.post(
+    "/recalcs",
+    status_code=202,
+    response_model=RecalcAccepted,
+    responses={404: {"model": RecalcRejected}, 409: {"model": RecalcRejected},
+               422: {"model": RecalcRejected}, 503: {"model": RecalcRejected}},
+)
+async def submit_recalc(req: RecalcRequest):
+    accepted, payload, reason = await _orchestrator(app).submit_recalc(req.sample_id)
+    if accepted:
+        return payload
+    if reason == "busy":
+        raise HTTPException(status_code=503, detail=payload)
+    if reason == "not_found":
+        raise HTTPException(status_code=404, detail=payload)
+    if reason == "not_completed":
+        raise HTTPException(status_code=409, detail=payload)
+    if reason == "missing_batches":
+        raise HTTPException(status_code=422, detail=payload)
+    raise HTTPException(status_code=500, detail="未知的复算受理结果")
+
+
+@app.get("/recalcs", response_model=list[RecalcStatus])
+async def list_recalcs() -> list:
+    return _orchestrator(app).recalc_statuses()
+
+
+@app.get("/recalcs/{recalc_id}", response_model=RecalcStatus)
+async def get_recalc(recalc_id: str) -> dict:
+    status = _orchestrator(app).get_recalc(recalc_id)
+    if status is None:
+        raise HTTPException(status_code=404, detail="复算任务不存在")
+    return status

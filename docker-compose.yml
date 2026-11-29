@@ -17,4 +17,6 @@ services:
       # 复检门限
       REINSPECT_THRESHOLD: "0.5"
       FEATURE_DIM: "16"
+      # 每位专家只留存最近 N 个成功的线上批次供复算查询
+      ONLINE_BATCH_RETENTION: "16"
     restart: unless-stopped
